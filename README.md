@@ -74,24 +74,39 @@ pushing *is* what this script does, continuously, for as long as it runs.
 
 ## What gets logged
 
-Every zone open/close change POSTs to
-`{API_BASE_URL}/alarm-zones/{zone_number}/log` with
-`{name, zone_type, event}`, where `event` is `open` or `restored`. This
-protocol's zone-state message only distinguishes open/faulted vs.
-restored (no separate fault/tamper/alarm distinction at this layer the
-way DSC's protocol has) -- a dedicated alarm-event code (Realtime CID)
-exists for richer detail but isn't parsed yet.
+Everything the panel sends after login is kept, in four layers:
 
-Every partition status change POSTs to
-`{API_BASE_URL}/alarm-partitions/{partition_number}/log` with
-`{name, status}`, where `status` is one of `ready`/`armed_stay`/
-`armed_away`/`alarm` (confirmed values), or `status_<hex>` for any
-status byte not yet confirmed against the spec.
-
-Panel-wide trouble conditions -- derived from the keypad display's
-icon/LED bitfield, not a dedicated trouble message -- POST to
-`{API_BASE_URL}/alarm-trouble/log` with `{condition}`, where `condition`
-is one of `low_battery`, `fire`, `ac_trouble`, or `system_trouble`.
+- **Every raw TPI line** POSTs to `{API_BASE_URL}/alarm-tpi/messages` as
+  `{command, data, payload}` (`alarm_tpi_messages`, append-only, no
+  dedup), where `payload` holds whatever was parsed from it (`{}` for
+  commands not parsed yet, such as `FF` Zone Timer Dump).
+- **Keypad state** (command 00): the full update POSTs to
+  `{API_BASE_URL}/alarm-partitions/{partition}/keypad`
+  (`alarm_keypad_logs`, deduped on change). It covers each of the 12
+  documented icon bits as its own flag (armed stay/away, ready, chime,
+  bypass, AC present, low battery, fire, check, alarm, alarm memory,
+  armed zero entry), the raw icon bitfield, the zone/user field, beep
+  and the 32-character display text.
+- **Contact ID events** (command 03, `QXXXPPZZZ`) POST to
+  `{API_BASE_URL}/alarm-cid/events` (`alarm_cid_events`): qualifier,
+  event code, partition, zone or user. The API adds a description for
+  standard codes (e.g. 441 "Armed stay", 401 "Open/close by user").
+- **Derived events**, as before:
+  - Zone open/close changes (command 01) POST to
+    `{API_BASE_URL}/alarm-zones/{zone_number}/log` with
+    `{name, zone_type, event}`, where `event` is `open` or `restored`.
+  - Partition status (command 02) POSTs to
+    `{API_BASE_URL}/alarm-partitions/{partition_number}/log` with
+    `{name, status}`, where `status` is `ready`/`armed_stay`/
+    `armed_away`/`alarm`, or `status_<hex>` for an unconfirmed byte.
+    Partitions not in `partition_map.json` that report `00` (unused)
+    are skipped.
+  - Trouble conditions (`low_battery`, `fire`, `ac_trouble`,
+    `system_trouble`, from the icon bits) POST to
+    `{API_BASE_URL}/alarm-trouble/log` when they appear, and as
+    `<condition>_restored` when they clear. After each (re)connect the
+    first keypad update posts every condition's state; the API skips
+    repeats.
 
 ## Scheduling
 

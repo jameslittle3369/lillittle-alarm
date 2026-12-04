@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""envisalink_2_postgres.py -- feed alarm zone/partition/trouble events
-from an EnvisaLink EVL3/4 module into sensors-backend-fastapi.
+"""envisalink_2_postgres.py -- feed everything an EnvisaLink EVL3/4
+module reports (raw TPI lines, keypad state, Contact ID events, and the
+zone/partition/trouble events derived from them) into
+sensors-backend-fastapi. See README.md "What gets logged".
 
 This panel turned out to speak EnvisaLink's **Ademco/Honeywell Vista**
 TPI variant, not DSC's numbered-code TPI protocol (confirmed live: the
@@ -75,11 +77,9 @@ MESSAGE_RE = re.compile(r"^%([0-9A-Fa-f]{2}),(.*)\$$")
 CMD_KEYPAD_UPDATE = "00"  # partition, 16-bit icon bitfield, zone/user, beep, 32-char display text
 CMD_ZONE_STATE = "01"  # 8-byte (16 hex char) little-endian bitfield, one bit per zone 1-64
 CMD_PARTITION_STATE = "02"  # 8-byte hex string, one status byte per partition 1-8
-# CMD 03 (Realtime CID Event) and FF (Zone Timer Dump) are not handled --
-# CID events carry richer per-event detail (specific trouble/alarm cause
-# codes) but need their own verified code-table before trusting them;
-# the icon bitfield + zone bitfield below already satisfy everything
-# this app set out to log.
+CMD_CID_EVENT = "03"  # Realtime Contact ID event: QXXXPPZZZ
+# Anything else (e.g. FF Zone Timer Dump) isn't parsed, but every line
+# after login is still stored raw via alarm-tpi/messages.
 
 # Icon/LED bitfield bit positions (Virtual Keypad Update, command 00).
 ICON_BIT_ARMED_STAY = 15
@@ -94,6 +94,32 @@ ICON_BIT_AC_PRESENT = 3
 ICON_BIT_ARMED_AWAY = 2
 ICON_BIT_ALARM_MEMORY = 1
 ICON_BIT_ALARM = 0
+
+# Every documented icon bit, by the column name the API stores it under.
+ICON_BITS = {
+    "armed_stay": ICON_BIT_ARMED_STAY,
+    "low_battery": ICON_BIT_LOW_BATTERY,
+    "fire": ICON_BIT_FIRE,
+    "ready": ICON_BIT_READY,
+    "check_trouble": ICON_BIT_CHECK_TROUBLE,
+    "armed_zero_entry": ICON_BIT_ARMED_ZERO_ENTRY,
+    "chime": ICON_BIT_CHIME,
+    "bypass": ICON_BIT_BYPASS,
+    "ac_present": ICON_BIT_AC_PRESENT,
+    "armed_away": ICON_BIT_ARMED_AWAY,
+    "alarm_memory": ICON_BIT_ALARM_MEMORY,
+    "alarm": ICON_BIT_ALARM,
+}
+
+# Trouble conditions logged to alarm-trouble/log, from the parsed icon
+# flags. Each is posted when it appears and as "<name>_restored" when it
+# clears.
+TROUBLE_CONDITIONS = {
+    "low_battery": lambda icons: icons["low_battery"],
+    "fire": lambda icons: icons["fire"],
+    "ac_trouble": lambda icons: not icons["ac_present"],
+    "system_trouble": lambda icons: icons["check_trouble"],
+}
 
 # Confirmed partition-status byte values (command 02); the doc mentions
 # a fuller 00-10 range but only documents these explicitly -- anything
@@ -171,10 +197,11 @@ class Config:
 
 class Pusher:
     """POSTs one event to one endpoint. A plain synchronous `requests`
-    call made from inside the async loop -- zone/partition/trouble events
-    are infrequent (not a per-second stream like rtl_433), so blocking
-    the loop for one HTTP request isn't worth an async HTTP client
-    dependency just for this."""
+    call made from inside the async loop -- even with every raw line
+    posted, traffic is a line every few seconds (not a per-second stream
+    like rtl_433), so blocking the loop for one HTTP request isn't worth
+    an async HTTP client dependency. The short timeout keeps a down API
+    from stalling the read loop for long."""
 
     def __init__(self, api_base_url: str, verbose: bool) -> None:
         self.api_base_url = api_base_url
@@ -183,7 +210,7 @@ class Pusher:
     def push(self, path: str, body: dict[str, Any], label: str) -> None:
         url = f"{self.api_base_url}/{path}"
         try:
-            response = requests.post(url, json=body, timeout=10)
+            response = requests.post(url, json=body, timeout=5)
             response.raise_for_status()
             if self.verbose:
                 print(f"{label}: created={response.json().get('created')}")
@@ -202,6 +229,10 @@ class EnvisalinkClient:
         # events for zones that were already open before this connection
         # started) rather than every currently-open zone looking "new".
         self._last_open_zones: set[int] | None = None
+        # Same idea for trouble conditions: None until the first keypad
+        # update, which posts every condition's current state (the API
+        # dedups) so anything that cleared while disconnected is logged.
+        self._last_troubles: set[str] | None = None
 
     def log(self, msg: str) -> None:
         if self.config.verbose:
@@ -224,6 +255,7 @@ class EnvisalinkClient:
             except Exception as exc:  # noqa: BLE001 -- keep the service alive; log and retry
                 print(f"unexpected error: {exc}", file=sys.stderr)
             self._last_open_zones = None
+            self._last_troubles = None
             print(f"reconnecting in {reconnect_delay:.0f}s...", file=sys.stderr)
             await asyncio.sleep(reconnect_delay)
             reconnect_delay = min(reconnect_delay * 2, RECONNECT_MAX)
@@ -289,39 +321,76 @@ class EnvisalinkClient:
             return
         code, data = match.group(1).upper(), match.group(2)
         self.log(f"<- {code} {data}")
+        payload: dict[str, Any] = {}
         if code == CMD_KEYPAD_UPDATE:
-            self._handle_keypad_update(data)
+            payload = self._handle_keypad_update(data)
         elif code == CMD_ZONE_STATE:
-            self._handle_zone_state(data)
+            payload = self._handle_zone_state(data)
         elif code == CMD_PARTITION_STATE:
-            self._handle_partition_state(data)
-        # Everything else (Realtime CID Event, Zone Timer Dump, etc.) is
-        # intentionally not handled yet -- see the module docstring.
+            payload = self._handle_partition_state(data)
+        elif code == CMD_CID_EVENT:
+            payload = self._handle_cid_event(data)
+        # Every line, handled or not, is kept raw with whatever was parsed
+        # from it. Only post-login lines reach here, so the password never
+        # does.
+        self.pusher.push(
+            "alarm-tpi/messages",
+            {"command": code, "data": data, "payload": payload},
+            f"tpi {code}",
+        )
 
-    def _handle_keypad_update(self, data: str) -> None:
-        # partition,icon_bitfield_hex,zone_or_user_hex,beep,display_text
+    def _handle_keypad_update(self, data: str) -> dict[str, Any]:
+        # partition,icon_bitfield_hex,zone_or_user,beep,display_text
         parts = data.split(",", 4)
         if len(parts) != 5:
-            return
-        _partition_hex, icon_hex, _zone_user_hex, _beep_hex, _text = parts
+            return {}
+        partition_hex, icon_hex, zone_or_user, beep_hex, text = parts
         try:
+            partition = int(partition_hex, 16)
             icon_bits = int(icon_hex, 16)
         except ValueError:
-            return
+            return {}
+        try:
+            beep: int | None = int(beep_hex, 16)
+        except ValueError:
+            beep = None
 
-        # Only the "something's wrong" bits become trouble events --
-        # the normal/good state of each (AC present, no fire, etc.)
-        # isn't something worth logging as its own event.
-        if icon_bits & (1 << ICON_BIT_LOW_BATTERY):
-            self.pusher.push("alarm-trouble/log", {"condition": "low_battery"}, "trouble low_battery")
-        if icon_bits & (1 << ICON_BIT_FIRE):
-            self.pusher.push("alarm-trouble/log", {"condition": "fire"}, "trouble fire")
-        if not icon_bits & (1 << ICON_BIT_AC_PRESENT):
-            self.pusher.push("alarm-trouble/log", {"condition": "ac_trouble"}, "trouble ac_trouble")
-        if icon_bits & (1 << ICON_BIT_CHECK_TROUBLE):
-            self.pusher.push("alarm-trouble/log", {"condition": "system_trouble"}, "trouble system_trouble")
+        icons = {name: bool(icon_bits & (1 << bit)) for name, bit in ICON_BITS.items()}
+        state: dict[str, Any] = {
+            "icon_bits": icon_bits,
+            **icons,
+            "zone_or_user": zone_or_user.strip() or None,
+            "beep": beep,
+            # The 32-char display is two 16-char keypad lines, space padded.
+            "display_text": text.strip() or None,
+        }
 
-    def _handle_zone_state(self, data: str) -> None:
+        partition_key = str(partition)
+        name = self.config.partition_map.get(partition_key, f"Partition {partition}")
+        self.pusher.push(
+            f"alarm-partitions/{partition_key}/keypad",
+            {"name": name, **state},
+            f"keypad {partition_key}",
+        )
+
+        troubles = {cond for cond, test in TROUBLE_CONDITIONS.items() if test(icons)}
+        if self._last_troubles is None:
+            # Baseline: post every condition's state; the API skips repeats.
+            appeared, cleared = troubles, set(TROUBLE_CONDITIONS) - troubles
+        else:
+            appeared = troubles - self._last_troubles
+            cleared = self._last_troubles - troubles
+        for cond in sorted(appeared):
+            self.pusher.push("alarm-trouble/log", {"condition": cond}, f"trouble {cond}")
+        for cond in sorted(cleared):
+            self.pusher.push(
+                "alarm-trouble/log", {"condition": f"{cond}_restored"}, f"trouble {cond} restored"
+            )
+        self._last_troubles = troubles
+
+        return {"partition": partition, **state}
+
+    def _handle_zone_state(self, data: str) -> dict[str, Any]:
         # 8-byte (16 hex char) little-endian bitfield, one bit per zone
         # 1-64: byte i (hex chars [2i:2i+2]) covers zones (8i+1)..(8i+8),
         # bit b (LSB-first within that byte) = zone (8i+b+1). Verified
@@ -339,17 +408,19 @@ class EnvisalinkClient:
                 if byte_val & (1 << bit):
                     open_zones.add(zone_base + bit + 1)
 
+        payload = {"open_zones": sorted(open_zones)}
         if self._last_open_zones is None:
             # First message on this connection: this is the current
             # state, not a batch of brand-new events.
             self._last_open_zones = open_zones
-            return
+            return payload
 
         for zone_number in sorted(open_zones - self._last_open_zones):
             self._push_zone_event(zone_number, "open")
         for zone_number in sorted(self._last_open_zones - open_zones):
             self._push_zone_event(zone_number, "restored")
         self._last_open_zones = open_zones
+        return payload
 
     def _push_zone_event(self, zone_number: int, event: str) -> None:
         zone_key = str(zone_number)
@@ -362,20 +433,44 @@ class EnvisalinkClient:
             f"zone {zone_number} ({name})",
         )
 
-    def _handle_partition_state(self, data: str) -> None:
+    def _handle_partition_state(self, data: str) -> dict[str, Any]:
         # 8-byte hex string, one status byte per partition (1-8) -- not
         # a bitfield like zone-state; each byte IS that partition's
         # status code directly.
+        statuses: dict[str, str] = {}
         for byte_index in range(0, len(data), 2):
             partition_number = str(byte_index // 2 + 1)
             byte_hex = data[byte_index : byte_index + 2].upper()
+            # Unused partitions report 00; only post configured ones (or
+            # any that report something), so they don't become phantom
+            # "Partition N" rows.
+            if partition_number not in self.config.partition_map and byte_hex == "00":
+                continue
             status = PARTITION_STATUS.get(byte_hex, f"status_{byte_hex}")
+            statuses[partition_number] = status
             name = self.config.partition_map.get(partition_number, f"Partition {partition_number}")
             self.pusher.push(
                 f"alarm-partitions/{partition_number}/log",
                 {"name": name, "status": status},
                 f"partition {partition_number} ({name})",
             )
+        return {"partitions": statuses}
+
+    def _handle_cid_event(self, data: str) -> dict[str, Any]:
+        # QXXXPPZZZ: qualifier (1 new event/opening, 3 restore/closing,
+        # 6 still present), 3-digit Contact ID code, 2-digit partition,
+        # 3-digit zone or user number.
+        raw = data.strip()
+        if len(raw) != 9 or not raw.isdigit():
+            return {}
+        event = {
+            "qualifier": int(raw[0]),
+            "code": int(raw[1:4]),
+            "partition": int(raw[4:6]),
+            "zone_or_user": int(raw[6:9]),
+        }
+        self.pusher.push("alarm-cid/events", {**event, "raw": raw}, f"cid {raw}")
+        return event
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
