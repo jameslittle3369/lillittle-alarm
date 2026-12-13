@@ -142,6 +142,12 @@ LOGIN_TIMEOUT = 10.0
 READ_TIMEOUT = 300.0
 
 
+def _describe(exc: BaseException) -> str:
+    """Exception name plus message; a bare TimeoutError has no message."""
+    message = str(exc)
+    return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+
+
 def load_json_map(path: str) -> dict[str, Any]:
     p = Path(path)
     if not p.exists():
@@ -251,9 +257,9 @@ class EnvisalinkClient:
                 await self._connect_and_listen()
                 reconnect_delay = RECONNECT_MIN  # clean disconnect, not a failure
             except (OSError, asyncio.IncompleteReadError, TimeoutError) as exc:
-                print(f"connection lost: {exc}", file=sys.stderr)
+                print(f"connection lost: {_describe(exc)}", file=sys.stderr)
             except Exception as exc:  # noqa: BLE001 -- keep the service alive; log and retry
-                print(f"unexpected error: {exc}", file=sys.stderr)
+                print(f"unexpected error: {_describe(exc)}", file=sys.stderr)
             self._last_open_zones = None
             self._last_troubles = None
             print(f"reconnecting in {reconnect_delay:.0f}s...", file=sys.stderr)
